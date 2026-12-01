@@ -1,0 +1,16 @@
+import os
+from building import *
+
+cwd = GetCurrentDir()
+root = str(Dir('#'))
+src = Glob('*.c')
+CPPPATH = [
+    cwd,
+    '..',
+    os.path.join(root, 'packages'),
+    os.path.join(root, 'packages', 'lvgl'),
+    os.path.join(root, 'packages', 'lvgl', 'src'),
+]
+
+group = DefineGroup('Display', src, depend = [''], CPPPATH = CPPPATH)
+Return('group')

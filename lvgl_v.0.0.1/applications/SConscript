@@ -1,0 +1,16 @@
+import os
+from building import *
+
+cwd     = GetCurrentDir()
+src     = Glob('*.c')
+CPPPATH = [cwd, str(Dir('#'))]
+
+for d in ['log', 'display']:
+    sub = os.path.join(cwd, d)
+    if os.path.exists(os.path.join(sub, 'SConscript')):
+        SConscript(os.path.join(d, 'SConscript'))
+        CPPPATH.append(sub)
+
+group = DefineGroup('Applications', src, depend = [''], CPPPATH = CPPPATH)
+
+Return('group')
