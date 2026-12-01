@@ -91,7 +91,7 @@ static uint8_t cst820_i2c_write_byte(uint8_t byte)
     cst820_delay();
     SCL_H();
     cst820_delay();
-    ack = (cst820_sda_read() == 0U) ? 1U : 0U;   /* 0 = ACK */
+    ack = (cst820_sda_read() == 0U) ? 0U : 1U;   /* 0 = ACK, 1 = NACK */
     SCL_L();
     return ack;
 }
@@ -255,3 +255,57 @@ static void cmd_touch(int argc, char **argv)
     }
 }
 MSH_CMD_EXPORT_ALIAS(cmd_touch, touch, read CST820 touch once);
+
+static void cmd_touch_loop(int argc, char **argv)
+{
+    uint32_t secs = 10U;
+    uint32_t end;
+    uint16_t x = 0U;
+    uint16_t y = 0U;
+    uint8_t pressed = 0U;
+
+    if (argc >= 2) {
+        secs = (uint32_t)strtoul(argv[1], RT_NULL, 0);
+        if (secs == 0U) {
+            secs = 1U;
+        }
+    }
+
+    (void)cst820_init();
+    end = (uint32_t)rt_tick_get() + secs * 1000U;
+    rt_kprintf("[TP] poll %lu s, touch the panel...\r\n", (unsigned long)secs);
+
+    while ((int32_t)(end - (uint32_t)rt_tick_get()) > 0) {
+        if (cst820_read(&x, &y, &pressed) == 0) {
+            if (pressed != 0U) {
+                rt_kprintf("[TP] x=%u y=%u\r\n", (unsigned)x, (unsigned)y);
+            }
+        } else {
+            rt_kprintf("[TP] NACK (check SCL/SDA/address)\r\n");
+            rt_thread_mdelay(200U);
+        }
+        rt_thread_mdelay(50U);
+    }
+    rt_kprintf("[TP] done\r\n");
+}
+MSH_CMD_EXPORT_ALIAS(cmd_touch_loop, touch_loop, poll CST820 for N seconds);
+
+static void cmd_i2c_scan(int argc, char **argv)
+{
+    uint16_t addr;
+
+    (void)argc;
+    (void)argv;
+
+    (void)cst820_init();
+    rt_kprintf("[I2C] scan 0x08..0x77\r\n");
+    for (addr = 0x08U; addr < 0x78U; addr++) {
+        cst820_i2c_start();
+        if (cst820_i2c_write_byte((uint8_t)(addr << 1)) == 0U) {
+            rt_kprintf("[I2C] ACK 0x%02X\r\n", (unsigned)addr);
+        }
+        cst820_i2c_stop();
+    }
+    rt_kprintf("[I2C] scan done\r\n");
+}
+MSH_CMD_EXPORT_ALIAS(cmd_i2c_scan, i2c_scan, scan I2C bus addresses);

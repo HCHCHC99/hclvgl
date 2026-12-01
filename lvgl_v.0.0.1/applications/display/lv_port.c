@@ -13,10 +13,15 @@
 #define LV_DRAW_BUF_LINES       (40U)
 #define LV_DRAW_BUF_PIXELS      (JD9855_WIDTH * LV_DRAW_BUF_LINES)
 
+/* 0 = 只初始化显示屏，不初始化触摸；调通显示后再改成 1 */
+#define LV_PORT_USE_TOUCH       (0)
+
 static lv_color_t s_draw_buf[LV_DRAW_BUF_PIXELS];
 static lv_disp_draw_buf_t s_disp_buf;
 static lv_disp_drv_t s_disp_drv;
+#if LV_PORT_USE_TOUCH
 static lv_indev_drv_t s_indev_drv;
+#endif
 
 #if LV_USE_LOG
 static void lv_log_cb(const char *buf)
@@ -37,6 +42,7 @@ static void lv_disp_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color
     lv_disp_flush_ready(drv);
 }
 
+#if LV_PORT_USE_TOUCH
 static void lv_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     uint16_t x = 0U;
@@ -53,13 +59,17 @@ static void lv_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
         data->state = LV_INDEV_STATE_RELEASED;
     }
 }
+#endif
 
 static int lv_port_disp_init(void)
 {
     if (jd9855_init() != 0) {
         return -1;
     }
-    jd9855_fill(0x0000U);
+    /* 开机自检：先整屏填红。若这里仍黑，问题在 QSPI/背光/面板初始化；
+       若能看到红再变暗，说明显示链路正常，问题在 LVGL UI 或触摸线程 */
+    jd9855_fill(0xF800U);
+    rt_thread_mdelay(80);
 
     lv_disp_draw_buf_init(&s_disp_buf, s_draw_buf, RT_NULL, LV_DRAW_BUF_PIXELS);
 
@@ -73,6 +83,7 @@ static int lv_port_disp_init(void)
     return 0;
 }
 
+#if LV_PORT_USE_TOUCH
 static int lv_port_indev_init(void)
 {
     (void)cst820_init();
@@ -84,6 +95,7 @@ static int lv_port_indev_init(void)
 
     return 0;
 }
+#endif
 
 static void lv_btn_event_cb(lv_event_t *e)
 {
@@ -156,7 +168,11 @@ static void lvgl_thread_entry(void *param)
         rt_kprintf("[LVGL] display init failed\r\n");
         return;
     }
+#if LV_PORT_USE_TOUCH
     (void)lv_port_indev_init();
+#else
+    rt_kprintf("[LVGL] display only, touch disabled\r\n");
+#endif
     lv_demo_ui();
 
     rt_kprintf("[LVGL] demo started\r\n");

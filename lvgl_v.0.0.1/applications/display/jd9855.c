@@ -34,6 +34,11 @@ typedef struct {
 } jd9855_init_cmd_t;
 
 static const jd9855_init_cmd_t s_jd9855_init_cmds[] = {
+    /* 命令集切换：用户命令集（官方 panel init 开头固定发） */
+    {0xFF, 3U, {0x20, 0x10, 0x00}, 0U},
+    /* 0x0B = BGR + MX + MY，与 ESP32 LVGL 例程一致 */
+    {0x36, 1U, {0x0B}, 0U},
+    {0x3A, 1U, {0x55}, 0U},
     {0xDE, 1U, {0x00}, 0U},
     {0xDF, 2U, {0x98, 0x55}, 0U},
     {0xCE, 2U, {0x0D, 0x00}, 0U},
@@ -79,8 +84,8 @@ static const jd9855_init_cmd_t s_jd9855_init_cmds[] = {
     {0x2A, 4U, {0x00, 0x00, 0x01, 0x67}, 0U},
     {0x2B, 4U, {0x00, 0x00, 0x01, 0x67}, 0U},
     {0x35, 0U, {0x00}, 0U},
-    /* 0x03 = MX|MY；若显示方向相反改成 0x00 */
-    {0x36, 1U, {0x03}, 0U},
+    /* 0x0B = BGR + MX + MY；若显示方向相反改成 0x00 */
+    {0x36, 1U, {0x0B}, 0U},
     {0x3A, 1U, {0x55}, 0U},
     {0xDE, 1U, {0x00}, 0U},
     {0x11, 0U, {0x00}, 120U},
@@ -88,10 +93,19 @@ static const jd9855_init_cmd_t s_jd9855_init_cmds[] = {
 };
 
 static uint8_t s_jd9855_inited = 0U;
+/* 默认走 1 线 DCOM：手册明确 DCOM 不支持多线，先保证能点亮；
+   需要试四线时在 MSH 执行 lcd_4line */
+static uint8_t s_use_4line = 0U;
 
 static void jd9855_qspi_wait_idle(void)
 {
+    uint32_t timeout = 2000000U;
+
     while (SET == QSPI_GetStatus(QSPI_FLAG_DIRECT_COMM_BUSY)) {
+        if (timeout == 0U) {
+            return;
+        }
+        timeout--;
     }
 }
 
@@ -120,9 +134,20 @@ static void jd9855_qspi_write(const uint8_t *buf, uint32_t len)
     jd9855_qspi_wait_idle();
 }
 
-static void jd9855_qspi_begin(void)
+static void jd9855_qspi_begin(uint8_t use_4line)
 {
     JD9855_CS_LOW();
+    /* 重要：QSPI_CustomReadConfig 会写 CCMD，DCOM 下写非 QSCR/QSDCOM
+       寄存器会退出直接通信模式。所以必须在进入 DCOM 之前配好协议。 */
+    jd9855_qspi_protocol(use_4line);
+    QSPI_EnterDirectCommMode();
+}
+
+static void jd9855_qspi_switch(uint8_t use_4line)
+{
+    jd9855_qspi_wait_idle();
+    QSPI_ExitDirectCommMode();
+    jd9855_qspi_protocol(use_4line);
     QSPI_EnterDirectCommMode();
 }
 
@@ -133,17 +158,18 @@ static void jd9855_qspi_end(void)
     JD9855_CS_HIGH();
 }
 
-/* 写命令：1 线 0x02 + 24bit 地址 + 四线参数 */
+/* 写命令：1 线 0x02 + 24bit 地址 + 参数 */
 static void jd9855_cmd(uint8_t cmd, const uint8_t *param, uint32_t len)
 {
     uint8_t header[4] = {JD9855_CMD_WRITE, 0x00U, cmd, 0x00U};
 
-    jd9855_qspi_begin();
-    jd9855_qspi_protocol(0U);
+    jd9855_qspi_begin(0U);
     jd9855_qspi_write(header, sizeof(header));
 
     if ((param != RT_NULL) && (len != 0U)) {
-        jd9855_qspi_protocol(1U);
+        if (s_use_4line != 0U) {
+            jd9855_qspi_switch(1U);
+        }
         jd9855_qspi_write(param, len);
     }
     jd9855_qspi_end();
@@ -203,6 +229,10 @@ int32_t jd9855_init(void)
 
     LL_PERIPH_WP(LL_PERIPH_GPIO | LL_PERIPH_FCG | LL_PERIPH_PWC_CLK_RMU);
 
+    /* 先点亮背光，便于区分是背光/供电问题还是 QSPI 初始化问题 */
+    jd9855_backlight(1U);
+    rt_kprintf("[LCD] qspi init start\r\n");
+
     /* QSPI：自定义标准读模式，Mode0，50MHz */
     (void)QSPI_StructInit(&stcQspiInit);
     stcQspiInit.u32ClockDiv     = QSPI_CLK_DIV4;
@@ -215,6 +245,7 @@ int32_t jd9855_init(void)
     stcQspiInit.u32ReleaseTime  = QSPI_QSSN_RELEASE_DELAY_QSCK1P5;
     stcQspiInit.u32IntervalTime = QSPI_QSSN_INTERVAL_QSCK2;
     if (QSPI_Init(&stcQspiInit) != LL_OK) {
+        rt_kprintf("[LCD] QSPI_Init failed\r\n");
         return -1;
     }
 
@@ -235,15 +266,20 @@ int32_t jd9855_init(void)
 
     jd9855_backlight(1U);
     s_jd9855_inited = 1U;
+    rt_kprintf("[LCD] init done\r\n");
     return 0;
 }
 
 void jd9855_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
-    uint8_t xs[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0,
-                     (uint8_t)(x1 >> 8), (uint8_t)x1};
-    uint8_t ys[4] = {(uint8_t)(y0 >> 8), (uint8_t)y0,
-                     (uint8_t)(y1 >> 8), (uint8_t)y1};
+    uint16_t xs0 = (uint16_t)(x0 + JD9855_X_OFFSET);
+    uint16_t ys0 = (uint16_t)(y0 + JD9855_Y_OFFSET);
+    uint16_t xs1 = (uint16_t)(x1 + JD9855_X_OFFSET);
+    uint16_t ys1 = (uint16_t)(y1 + JD9855_Y_OFFSET);
+    uint8_t xs[4] = {(uint8_t)(xs0 >> 8), (uint8_t)xs0,
+                     (uint8_t)(xs1 >> 8), (uint8_t)xs1};
+    uint8_t ys[4] = {(uint8_t)(ys0 >> 8), (uint8_t)ys0,
+                     (uint8_t)(ys1 >> 8), (uint8_t)ys1};
 
     jd9855_cmd(0x2AU, xs, sizeof(xs));
     jd9855_cmd(0x2BU, ys, sizeof(ys));
@@ -251,13 +287,25 @@ void jd9855_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 
 void jd9855_begin_pixels(void)
 {
-    /* 1 线 0x32 + 24bit 地址 0x002C00，随后 4 线像素 */
-    uint8_t header[4] = {JD9855_CMD_QWRITE, 0x00U, JD9855_ADDR_GRAM, 0x00U};
+    uint8_t header[4];
+    uint8_t use_4 = s_use_4line;
 
-    jd9855_qspi_begin();
-    jd9855_qspi_protocol(0U);
+    if (use_4 != 0U) {
+        /* 0x32 + 24bit 地址 0x002C00（四线写 GRAM） */
+        header[0] = JD9855_CMD_QWRITE;
+    } else {
+        /* 1 线兼容路径：0x02 + 24bit 地址 0x002C00 */
+        header[0] = JD9855_CMD_WRITE;
+    }
+    header[1] = 0x00U;
+    header[2] = JD9855_ADDR_GRAM;
+    header[3] = 0x00U;
+
+    jd9855_qspi_begin(0U);
     jd9855_qspi_write(header, sizeof(header));
-    jd9855_qspi_protocol(1U);
+    if (use_4 != 0U) {
+        jd9855_qspi_switch(1U);
+    }
 }
 
 void jd9855_push_pixels(const uint16_t *pixels, uint32_t count)
@@ -307,6 +355,32 @@ void jd9855_fill(uint16_t color)
     jd9855_end_pixels();
 }
 
+static void jd9855_fill_rect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16_t color)
+{
+    static uint16_t line[JD9855_WIDTH];
+    uint32_t w;
+    uint32_t h;
+    uint32_t i;
+
+    if ((x0 >= JD9855_WIDTH) || (y0 >= JD9855_HEIGHT) || (x1 >= JD9855_WIDTH) || (y1 >= JD9855_HEIGHT) ||
+        (x1 < x0) || (y1 < y0)) {
+        return;
+    }
+
+    w = (uint32_t)(x1 - x0 + 1U);
+    h = (uint32_t)(y1 - y0 + 1U);
+    for (i = 0U; i < w; i++) {
+        line[i] = color;
+    }
+
+    jd9855_set_window(x0, y0, x1, y1);
+    jd9855_begin_pixels();
+    for (i = 0U; i < h; i++) {
+        jd9855_push_pixels(line, w);
+    }
+    jd9855_end_pixels();
+}
+
 uint8_t jd9855_te_level(void)
 {
     return (GPIO_ReadInputPins(JD9855_TE_PORT, JD9855_TE_PIN) != 0U) ? 1U : 0U;
@@ -329,13 +403,18 @@ static void cmd_lcd_init(int argc, char **argv)
     (void)argc;
     (void)argv;
 
+    /* 强制回到 1 线并重新初始化，用于四线测试黑屏后的恢复 */
+    s_use_4line = 0U;
+    s_jd9855_inited = 0U;
+
     if (jd9855_init() == 0) {
-        rt_kprintf("[LCD] JD9855 init OK, %ux%u QSPI\r\n", JD9855_WIDTH, JD9855_HEIGHT);
+        rt_kprintf("[LCD] JD9855 init OK, %ux%u QSPI 1-line\r\n", JD9855_WIDTH, JD9855_HEIGHT);
     } else {
         rt_kprintf("[LCD] JD9855 init FAILED\r\n");
     }
 }
-MSH_CMD_EXPORT_ALIAS(cmd_lcd_init, lcd_init, init JD9855 QSPI panel);
+MSH_CMD_EXPORT_ALIAS(cmd_lcd_init, lcd_init, reinit JD9855 in 1-line mode);
+MSH_CMD_EXPORT_ALIAS(cmd_lcd_init, lcd_reset, reinit JD9855 in 1-line mode);
 
 static void cmd_lcd_fill(int argc, char **argv)
 {
@@ -352,6 +431,80 @@ static void cmd_lcd_fill(int argc, char **argv)
     rt_kprintf("[LCD] fill RGB565=0x%04X\r\n", color);
 }
 MSH_CMD_EXPORT_ALIAS(cmd_lcd_fill, lcd_fill, fill panel: lcd_fill <hex565>);
+
+static void cmd_lcd_test(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    if (jd9855_init() != 0) {
+        rt_kprintf("[LCD] init failed\r\n");
+        return;
+    }
+
+    jd9855_fill(0x0000U);
+    /* 白色 2px 边框 */
+    jd9855_fill_rect(0, 0, (uint16_t)(JD9855_WIDTH - 1U), 1U, 0xFFFFU);
+    jd9855_fill_rect(0, (uint16_t)(JD9855_HEIGHT - 2U), (uint16_t)(JD9855_WIDTH - 1U), (uint16_t)(JD9855_HEIGHT - 1U), 0xFFFFU);
+    jd9855_fill_rect(0, 0, 1U, (uint16_t)(JD9855_HEIGHT - 1U), 0xFFFFU);
+    jd9855_fill_rect((uint16_t)(JD9855_WIDTH - 2U), 0, (uint16_t)(JD9855_WIDTH - 1U), (uint16_t)(JD9855_HEIGHT - 1U), 0xFFFFU);
+    /* 中心十字：竖绿横红 */
+    jd9855_fill_rect(178U, 0, 181U, (uint16_t)(JD9855_HEIGHT - 1U), 0x07E0U);
+    jd9855_fill_rect(0, 178U, (uint16_t)(JD9855_WIDTH - 1U), 181U, 0xF800U);
+    /* 四角 20x20 色块：红/绿/蓝/黄 */
+    jd9855_fill_rect(20U, 20U, 39U, 39U, 0xF800U);
+    jd9855_fill_rect(320U, 20U, 339U, 39U, 0x07E0U);
+    jd9855_fill_rect(20U, 320U, 39U, 339U, 0x001FU);
+    jd9855_fill_rect(320U, 320U, 339U, 339U, 0xFFE0U);
+
+    rt_kprintf("[LCD] test pattern: %ux%u, border/cross/corners\r\n",
+               JD9855_WIDTH, JD9855_HEIGHT);
+}
+MSH_CMD_EXPORT_ALIAS(cmd_lcd_test, lcd_test, draw screen geometry test pattern);
+
+static void cmd_lcd_1line(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    s_use_4line = 0U;
+    s_jd9855_inited = 0U;
+    if (jd9855_init() != 0) {
+        rt_kprintf("[LCD] 1-line init failed\r\n");
+        return;
+    }
+    jd9855_fill(0xF800U);
+    rt_kprintf("[LCD] 1-line QSPI mode, fill red\r\n");
+}
+MSH_CMD_EXPORT_ALIAS(cmd_lcd_1line, lcd_1line, test hardware QSPI 1-line mode);
+
+static void cmd_lcd_4line(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    s_use_4line = 1U;
+    s_jd9855_inited = 0U;
+    if (jd9855_init() != 0) {
+        rt_kprintf("[LCD] 4-line init failed\r\n");
+        return;
+    }
+    jd9855_fill(0x001FU);
+    rt_kprintf("[LCD] 4-line QSPI mode, fill blue (black screen -> run lcd_init)\r\n");
+}
+MSH_CMD_EXPORT_ALIAS(cmd_lcd_4line, lcd_4line, test hardware QSPI 4-line mode);
+
+static void cmd_lcd_bl(int argc, char **argv)
+{
+    uint8_t on = 1U;
+
+    if (argc >= 2) {
+        on = (uint8_t)((atoi(argv[1]) != 0) ? 1U : 0U);
+    }
+    jd9855_backlight(on);
+    rt_kprintf("[LCD] backlight %s\r\n", (on != 0U) ? "on" : "off");
+}
+MSH_CMD_EXPORT_ALIAS(cmd_lcd_bl, lcd_bl, backlight on/off: lcd_bl 0|1);
 
 static void cmd_lcd_bench(int argc, char **argv)
 {
